@@ -100,9 +100,9 @@
   --ic-md:16px;
   --ic-lg:20px;
   --z-sticky:40;
+  --z-scrim:45;
   --z-sidebar:50;
   --z-popover:60;
-  --z-scrim:150;
   --z-modal:200;
   --sidebar-w:244px;
   --header-h:64px;
@@ -2194,7 +2194,7 @@ function pill(s){
     "Aktif":"pill-green","Perlu Perhatian":"pill-yellow","Non-Aktif":"pill-gray","Hilang":"pill-red",
     "Sesuai":"pill-green","Selisih Kurang":"pill-red","Selisih Lebih":"pill-yellow",
     "Menunggu Pengadaan":"pill-yellow","Dalam Proses":"pill-blue","Dalam Investigasi":"pill-yellow",
-    "Ditemukan":"pill-green"};
+    "Ditemukan":"pill-green","Cocok":"pill-green","Belum sama":"pill-yellow","Gagal":"pill-red","Belum dicek":"pill-gray"};
   return `<span class="pill ${map[s]||'pill-gray'}">${esc(s)}</span>`;
 }
 function opts(list, withSemua){
@@ -2277,6 +2277,187 @@ function loadData(){
   }
 }
 
+/* =====================================================================
+   SINKRONISASI DATA INVENTORY -- localStorage <-> Supabase
+   TAHAP SAAT INI: infrastruktur baca/tulis + sinkronisasi MANUAL saja.
+   - localStorage TETAP sumber data utama aplikasi (tidak diubah).
+   - Tabel Supabase HANYA terisi saat Administrator menekan tombol
+     "Sinkronkan Sekarang" di halaman User Management.
+   - TIDAK ada auto-sync diam-diam di background pada tahap ini --
+     supaya setiap penulisan ke Supabase bisa diverifikasi dengan sadar
+     sebelum nanti (langkah terpisah, belum dilakukan) aplikasi benar-
+     benar dipindah membaca dari Supabase dan localStorage dinonaktifkan.
+   Field id (UUID) ditambahkan ke setiap record sebagai kunci upsert --
+   record lama yang belum punya id akan diberi id baru sekali saja
+   (ensureLocalIds), tanpa mengubah field lain / tanpa menghapus apa pun.
+===================================================================== */
+const SYNC_TABLES = {
+  master: { table:'master', label:'Master Inventory', arr:()=>master,
+    toRow: m=>({ id:m.id, kode:m.kode, nama:m.nama, kategori:m.kategori, merk:m.merk,
+      ukuran:m.ukuran, satuan:m.satuan, lokasi:m.lokasi, rak:m.rak, supplier:m.supplier,
+      stok_awal:m.stokAwal, min:m.min, max:m.max, kondisi:m.kondisi, status:m.status,
+      tgl_expired:m.tglExpired, keterangan:m.keterangan, foto:m.foto, created_at:m.createdAt }),
+    fromRow: r=>({ id:r.id, kode:r.kode, nama:r.nama, kategori:r.kategori, merk:r.merk,
+      ukuran:r.ukuran, satuan:r.satuan, lokasi:r.lokasi, rak:r.rak, supplier:r.supplier,
+      stokAwal:r.stok_awal, min:r.min, max:r.max, kondisi:r.kondisi, status:r.status,
+      tglExpired:r.tgl_expired, keterangan:r.keterangan, foto:r.foto, createdAt:r.created_at }) },
+  masuk: { table:'barang_masuk', label:'Barang Masuk', arr:()=>masuk,
+    toRow: x=>({id:x.id, doc:x.doc, tanggal:x.tanggal, supplier:x.supplier, kode:x.kode,
+      jumlah:x.jumlah, pic:x.pic, ket:x.ket, foto:x.foto, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, doc:r.doc, tanggal:r.tanggal, supplier:r.supplier, kode:r.kode,
+      jumlah:r.jumlah, pic:r.pic, ket:r.ket, foto:r.foto, createdAt:r.created_at}) },
+  keluar: { table:'barang_keluar', label:'Barang Keluar', arr:()=>keluar,
+    toRow: x=>({id:x.id, doc:x.doc, tanggal:x.tanggal, tujuan:x.tujuan, kode:x.kode,
+      jumlah:x.jumlah, pic:x.pic, ket:x.ket, foto:x.foto, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, doc:r.doc, tanggal:r.tanggal, tujuan:r.tujuan, kode:r.kode,
+      jumlah:r.jumlah, pic:r.pic, ket:r.ket, foto:r.foto, createdAt:r.created_at}) },
+  pinjam: { table:'peminjaman', label:'Peminjaman', arr:()=>pinjam,
+    toRow: x=>({id:x.id, no:x.no, tanggal:x.tanggal, nama:x.nama, dept:x.dept, kode:x.kode,
+      jumlah:x.jumlah, tgl_pinjam:x.tglPinjam, rencana:x.rencana, status:x.status, pic:x.pic,
+      ket:x.ket, foto:x.foto, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, no:r.no, tanggal:r.tanggal, nama:r.nama, dept:r.dept, kode:r.kode,
+      jumlah:r.jumlah, tglPinjam:r.tgl_pinjam, rencana:r.rencana, status:r.status, pic:r.pic,
+      ket:r.ket, foto:r.foto, createdAt:r.created_at}) },
+  kembali: { table:'pengembalian', label:'Pengembalian', arr:()=>kembali,
+    toRow: x=>({id:x.id, no:x.no, no_pinjam:x.noPinjam, tanggal:x.tanggal, nama:x.nama, dept:x.dept,
+      kode:x.kode, jumlah:x.jumlah, kondisi:x.kondisi, status:x.status, pic:x.pic, ket:x.ket,
+      foto:x.foto, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, no:r.no, noPinjam:r.no_pinjam, tanggal:r.tanggal, nama:r.nama, dept:r.dept,
+      kode:r.kode, jumlah:r.jumlah, kondisi:r.kondisi, status:r.status, pic:r.pic, ket:r.ket,
+      foto:r.foto, createdAt:r.created_at}) },
+  rusak: { table:'barang_rusak', label:'Barang Rusak', arr:()=>rusak,
+    toRow: x=>({id:x.id, no:x.no, tanggal:x.tanggal, kode:x.kode, jumlah:x.jumlah,
+      penyebab:x.penyebab, tindakan:x.tindakan, status:x.status, foto:x.foto, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, no:r.no, tanggal:r.tanggal, kode:r.kode, jumlah:r.jumlah,
+      penyebab:r.penyebab, tindakan:r.tindakan, status:r.status, foto:r.foto, createdAt:r.created_at}) },
+  hilang: { table:'barang_hilang', label:'Barang Hilang', arr:()=>hilang,
+    toRow: x=>({id:x.id, no:x.no, tanggal:x.tanggal, kode:x.kode, jumlah:x.jumlah,
+      lokasi:x.lokasi, pic:x.pic, status:x.status, ket:x.ket, foto:x.foto, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, no:r.no, tanggal:r.tanggal, kode:r.kode, jumlah:r.jumlah,
+      lokasi:r.lokasi, pic:r.pic, status:r.status, ket:r.ket, foto:r.foto, createdAt:r.created_at}) },
+  expired: { table:'expired_log', label:'Expired Log', arr:()=>expiredLog,
+    toRow: x=>({id:x.id, kode:x.kode, tindakan:x.tindakan, tanggal:x.tanggal, pic:x.pic,
+      catatan:x.catatan, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, kode:r.kode, tindakan:r.tindakan, tanggal:r.tanggal, pic:r.pic,
+      catatan:r.catatan, createdAt:r.created_at}) },
+  opname: { table:'stock_opname', label:'Stock Opname', arr:()=>opname,
+    toRow: x=>({id:x.id, no:x.no, tanggal:x.tanggal, lokasi:x.lokasi, kode:x.kode,
+      stok_fisik:x.stokFisik, pic:x.pic, catatan:x.catatan, foto:x.foto, created_at:x.createdAt}),
+    fromRow: r=>({id:r.id, no:r.no, tanggal:r.tanggal, lokasi:r.lokasi, kode:r.kode,
+      stokFisik:r.stok_fisik, pic:r.pic, catatan:r.catatan, foto:r.foto, createdAt:r.created_at}) },
+};
+
+/* Beri id (UUID) ke record lama yang belum punya -- idempotent, hanya
+   menambah field id, tidak mengubah/menghapus field lain. */
+function ensureLocalIds(){
+  let changed = false;
+  Object.values(SYNC_TABLES).forEach(cfg=>{
+    cfg.arr().forEach(row=>{
+      if(!row.id){ row.id = (crypto?.randomUUID ? crypto.randomUUID() : uid()+'-'+uid()+'-'+uid()); changed = true; }
+    });
+  });
+  if(changed) saveData();
+  return changed;
+}
+
+/* Dorong seluruh data lokal ke Supabase (upsert by id) -- TIDAK menghapus
+   apa pun di localStorage maupun di Supabase; aman dijalankan berkali-kali. */
+async function syncPushAll(onProgress){
+  if(!guardWrite('users')) return null; /* hanya Administrator */
+  ensureLocalIds();
+  const results = {};
+  for(const [key, cfg] of Object.entries(SYNC_TABLES)){
+    const rows = cfg.arr().map(cfg.toRow);
+    results[key] = { label:cfg.label, total: rows.length, pushed: 0, failed: 0, error: null };
+    if(!rows.length){ if(onProgress) onProgress(key, results[key]); continue; }
+    const BATCH = 200; /* kirim per-batch supaya satu payload tidak terlalu besar */
+    for(let i=0;i<rows.length;i+=BATCH){
+      const batch = rows.slice(i, i+BATCH);
+      try{
+        const { error } = await supabaseClient.from(cfg.table).upsert(batch, {onConflict:'id'});
+        if(error) throw error;
+        results[key].pushed += batch.length;
+      }catch(err){
+        console.error(`Gagal sinkronisasi ${cfg.table}:`, err);
+        results[key].failed += batch.length;
+        results[key].error = err?.message || 'Tidak diketahui';
+      }
+    }
+    if(onProgress) onProgress(key, results[key]);
+  }
+  return results;
+}
+
+/* Bandingkan jumlah baris lokal vs Supabase per modul -- read-only,
+   tidak mengubah data di kedua sisi. */
+async function syncVerifyCounts(){
+  const results = {};
+  for(const [key, cfg] of Object.entries(SYNC_TABLES)){
+    const localCount = cfg.arr().length;
+    let remoteCount = null, error = null;
+    try{
+      const { count, error:err } = await supabaseClient.from(cfg.table).select('id', {count:'exact', head:true});
+      if(err) throw err;
+      remoteCount = count;
+    }catch(err){ error = err?.message || 'Tidak diketahui'; }
+    results[key] = { label:cfg.label, local: localCount, remote: remoteCount, match: remoteCount===localCount, error };
+  }
+  return results;
+}
+
+/* Tarik seluruh data dari Supabase. Fungsi ini DIBUAT untuk tahap
+   berikutnya (saat aplikasi dipindah membaca dari Supabase) -- TIDAK
+   dipanggil otomatis di mana pun pada tahap ini. */
+async function syncPullAll(){
+  const next = {};
+  for(const [key, cfg] of Object.entries(SYNC_TABLES)){
+    try{
+      const { data, error } = await supabaseClient.from(cfg.table).select('*').order('created_at', {ascending:true});
+      if(error) throw error;
+      next[key] = (data||[]).map(cfg.fromRow);
+    }catch(err){
+      console.error(`Gagal menarik data ${cfg.table}:`, err);
+      return null; /* gagal total -- jangan pasang data sebagian */
+    }
+  }
+  return next;
+}
+
+/* =====================================================================
+   MASTER INVENTORY -- Supabase (public.master) sebagai SOURCE OF TRUTH
+   Berbeda dari 8 modul transaksi lain (yang masih localStorage/tahap
+   sebelumnya): Master sekarang dibaca langsung dari Supabase setiap
+   kali #/app dimasuki (lihat router, cabang isApp), menimpa `master`
+   sepenuhnya. localStorage TETAP terisi (lewat saveData() yang sudah
+   ada) sebagai cache/fallback murni -- lihat penanganan error di bawah:
+   cache lama HANYA dipakai kalau fetch ke Supabase gagal, dan selalu
+   ditimpa bersih begitu fetch berhasil (bukan digabung/merge).
+===================================================================== */
+let masterLoadError = false;
+async function loadMasterFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient
+      .from('master').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    master = (data||[]).map(row => ({
+      id: row.id, kode: row.kode, nama: row.nama, kategori: row.kategori, merk: row.merk,
+      ukuran: row.ukuran, satuan: row.satuan, lokasi: row.lokasi, rak: row.rak, supplier: row.supplier,
+      stokAwal: row.stok_awal, min: row.min, max: row.max, kondisi: row.kondisi, status: row.status,
+      tglExpired: row.tgl_expired, keterangan: row.keterangan, foto: row.foto, createdAt: row.created_at
+    }));
+    masterLoadError = false;
+  }catch(err){
+    console.error("Gagal memuat Master Inventory dari Supabase:", err);
+    masterLoadError = true;
+    /* SENGAJA tidak menimpa `master` dengan array kosong di sini --
+       biarkan cache localStorage terakhir (dari loadData() saat start)
+       tetap tampil sebagai fallback, sesuai ketentuan localStorage
+       boleh dipakai sebagai fallback bila Supabase tidak terjangkau. */
+    toast("Gagal memuat Master Inventory terbaru dari database. Menampilkan cache terakhir di perangkat ini (mungkin tidak terbaru).","crit");
+  }
+  if(typeof renderAll === 'function') renderAll();
+}
+
 /* Kegagalan simpan kini memunculkan banner, bukan teks kecil di pojok --
    kehilangan data tidak boleh terjadi tanpa disadari. */
 function renderSaveIndicator(ok){
@@ -2303,8 +2484,8 @@ function renderSaveIndicator(ok){
 }
 
 function clearAllData(){
-  if(!confirm("Hapus SEMUA data yang tersimpan di browser ini?\n\nTindakan ini tidak dapat dibatalkan. Sebaiknya lakukan Export terlebih dahulu.")) return;
-  master=[]; masuk=[]; keluar=[]; pinjam=[]; kembali=[]; rusak=[]; hilang=[]; opname=[]; expiredLog=[];
+  if(!confirm("Hapus SEMUA data transaksi (Barang Masuk/Keluar, Peminjaman, Rusak, Hilang, Opname, dsb) yang tersimpan di browser ini?\n\nMaster Inventory TIDAK terpengaruh -- data itu tersimpan di database Supabase, bukan di browser ini.\n\nTindakan ini tidak dapat dibatalkan. Sebaiknya lakukan Export terlebih dahulu.")) return;
+  masuk=[]; keluar=[]; pinjam=[]; kembali=[]; rusak=[]; hilang=[]; opname=[]; expiredLog=[];
   localStorage.removeItem(STORAGE_KEY);
   localStorage.removeItem(DRAFT_KEY);
   drafts = {};
@@ -2312,7 +2493,8 @@ function clearAllData(){
   fotoPreviews = {};
   buildContentShell();
   renderAll();
-  toast("Seluruh data telah dihapus.", "warn");
+  if(typeof loadMasterFromSupabase === 'function') loadMasterFromSupabase(); /* Master dimuat ulang dari Supabase, bukan ikut kosong */
+  toast("Seluruh data transaksi lokal telah dihapus. Master Inventory tidak terpengaruh.", "warn");
 }
 
 /* =====================================================================
@@ -2346,16 +2528,45 @@ function deleteRusak(i){ deleteRow('rusak',i); }
 function deleteHilang(i){ deleteRow('hilang',i); }
 function deleteOpname(i){ deleteRow('opname',i); }
 function deleteExpiredLog(i){ deleteRow('expired',i); }
-function deleteMaster(kode){
+async function deleteMaster(kode){
   if(!guardWrite('master')) return;
   const item = master.find(m=>m.kode===kode);
   if(!item) return;
+  if(!item.id){
+    toast(`Item ${esc(kode)} belum tersinkron ke database (tidak ada ID Supabase). Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit");
+    return;
+  }
   const idx = master.indexOf(item);
   if(!confirm(`Hapus item "${kode}" dari Master Inventory?\n\nCatatan: transaksi terkait (Barang Masuk/Keluar/Peminjaman, dsb) pada item ini TIDAK ikut terhapus otomatis.`)) return;
+
+  const { error } = await supabaseClient.from('master').delete().eq('id', item.id);
+  if(error){
+    console.error("Gagal menghapus item Master dari Supabase:", error);
+    toast("Gagal menghapus item dari database. Item TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
   master.splice(idx,1);
   resetForm('master');
   toast(`Item ${esc(kode)} dihapus dari Master.`, "warn",
-    {label:"Urungkan", run:()=>{ master.splice(idx,0,item); resetForm('master'); toast("Penghapusan dibatalkan.","good"); }});
+    {label:"Urungkan", run:()=>undoDeleteMaster(item, idx)});
+}
+/* Undo hapus = insert ulang ke Supabase (baris lama sudah benar-benar
+   terhapus di database, jadi Supabase akan membuatkan ID baru). */
+async function undoDeleteMaster(item, idx){
+  const payload = { kode:item.kode, nama:item.nama, kategori:item.kategori, merk:item.merk,
+    ukuran:item.ukuran, satuan:item.satuan, lokasi:item.lokasi, rak:item.rak, supplier:item.supplier,
+    stok_awal:item.stokAwal, min:item.min, max:item.max, kondisi:item.kondisi, status:item.status,
+    tgl_expired:item.tglExpired, keterangan:item.keterangan, foto:item.foto, created_at:item.createdAt,
+    created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('master').insert(payload).select().single();
+  if(error){
+    console.error("Gagal membatalkan penghapusan item Master:", error);
+    toast("Gagal membatalkan penghapusan -- item tidak berhasil dikembalikan ke database.","crit");
+    return;
+  }
+  master.splice(idx,0,{ ...item, id:data.id });
+  resetForm('master');
+  toast("Penghapusan dibatalkan.","good");
 }
 
 /* =====================================================================
@@ -3158,7 +3369,7 @@ function dashboardTemplate(){
   <div class="surface surface--pad" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
     <div style="flex:1;min-width:220px">
       <h3 class="panel-heading">Data tersimpan lokal</h3>
-      <p class="page-subtitle" style="margin-top:4px">Seluruh data hanya berada di browser ini dan tidak dikirim ke server manapun. Lakukan Export secara berkala sebagai cadangan.</p>
+      <p class="page-subtitle" style="margin-top:4px">Master Inventory kini tersimpan di database Supabase (sinkron antar-perangkat). Modul transaksi lain (Barang Masuk/Keluar, Peminjaman, dsb) masih tersimpan di browser ini. Lakukan Export secara berkala sebagai cadangan.</p>
     </div>
     <button class="btn btn-secondary" onclick="exportData()">${ico('download','icon-sm')} Export JSON</button>
     <button class="btn btn-danger" onclick="clearAllData()">${ico('trash','icon-sm')} Hapus Semua Data</button>
@@ -3618,7 +3829,75 @@ function usersTemplate(){
     </div>`
   + tablePanel('users','Daftar User',
       ["No","Nama Lengkap","Username","Email","Departemen/Divisi","Role","Status","Aksi"],
-      "usersBody","usersCount");
+      "usersBody","usersCount")
+  + migrationPanelHTML();
+}
+/* =====================================================================
+   PANEL MIGRASI DATA KE SUPABASE (Administrator only)
+   Murni alat bantu manual: cek perbandingan jumlah data & sinkronkan
+   atas permintaan sadar admin. TIDAK mengubah localStorage, TIDAK
+   mengubah sumber data aplikasi (masih localStorage sampai ada
+   keputusan terpisah untuk berpindah).
+===================================================================== */
+function migrationPanelHTML(){
+  return `<section class="panel" style="margin-top:var(--sp-5)">
+    <div class="panel-hd">${ico('refresh','icon-sm')}<h3>Migrasi Data ke Supabase</h3></div>
+    <div style="padding:0 var(--sp-4) var(--sp-4)">
+      <p style="font-size:var(--fs-2);color:var(--text-2);margin:var(--sp-2) 0 var(--sp-4)">
+        Alat bantu memindahkan data inventory (localStorage) ke database Supabase secara terpusat.
+        <b>localStorage TIDAK dihapus</b> oleh proses ini, dan aplikasi <b>masih membaca dari localStorage</b>
+        seperti biasa -- ini baru tahap sinkronisasi &amp; verifikasi, belum tahap berpindah sumber data.
+      </p>
+      <div class="toolbar-actions" style="margin-bottom:var(--sp-4)">
+        <button class="btn btn-secondary" onclick="runSyncVerify()">${ico('search','icon-sm')} Cek Perbandingan</button>
+        <button class="btn btn-primary" onclick="runSyncPush()">${ico('download','icon-sm')} Sinkronkan Sekarang (Local &rarr; Supabase)</button>
+      </div>
+      <div class="table-wrap">
+        <table><caption class="sr-only">Status sinkronisasi per modul</caption>
+          <thead><tr><th>Modul</th><th class="num">Data Lokal</th><th class="num">Data Supabase</th><th>Status</th></tr></thead>
+          <tbody id="syncStatusBody"><tr><td colspan="4"><div class="empty-state">
+            <span class="ic">${ico('inbox')}</span>
+            <span class="empty-desc">Klik "Cek Perbandingan" untuk melihat status.</span>
+          </div></td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>`;
+}
+async function runSyncVerify(){
+  const body = document.getElementById('syncStatusBody');
+  if(body) body.innerHTML = `<tr><td colspan="4"><div class="empty-state"><span class="empty-desc">Memeriksa...</span></div></td></tr>`;
+  const results = await syncVerifyCounts();
+  renderSyncStatus(results);
+}
+async function runSyncPush(){
+  if(!confirm("Kirim seluruh data lokal ke Supabase sekarang?\n\nData di localStorage TIDAK akan dihapus/diubah. Proses ini hanya menyalin (upsert) data ke Supabase -- aman diulang.")) return;
+  toast("Sinkronisasi dimulai...","warn");
+  const results = await syncPushAll();
+  if(!results) return;
+  let totalPushed=0, totalFailed=0;
+  Object.values(results).forEach(r=>{ totalPushed+=r.pushed; totalFailed+=r.failed; });
+  if(totalFailed===0){
+    toast(`Sinkronisasi selesai: ${totalPushed} baris berhasil dikirim ke Supabase.`,"good");
+  }else{
+    toast(`Sinkronisasi selesai dengan sebagian gagal: ${totalPushed} berhasil, ${totalFailed} gagal. Lihat console untuk detail.`,"crit");
+  }
+  await runSyncVerify();
+}
+function renderSyncStatus(results){
+  const body = document.getElementById('syncStatusBody');
+  if(!body || !results) return;
+  const rows = Object.values(results).map(r=>{
+    let statusHtml;
+    if(r.error) statusHtml = pill('Gagal');
+    else if(r.remote===null) statusHtml = pill('Belum dicek');
+    else if(r.match) statusHtml = pill('Cocok');
+    else statusHtml = pill('Belum sama');
+    return `<tr><td>${esc(r.label)}</td><td class="num">${r.local}</td>
+      <td class="num">${r.remote===null?'—':r.remote}</td>
+      <td>${statusHtml}${r.error?`<div style="font-size:var(--fs-1);color:var(--danger-ink);margin-top:2px">${esc(r.error)}</div>`:''}</td></tr>`;
+  });
+  body.innerHTML = rows.join('');
 }
 function renderUsers(){
   const body = document.getElementById('usersBody');
@@ -3716,19 +3995,46 @@ function checkStok(kode, jumlah){
   return true;
 }
 
-function submitMaster(){
+let masterSubmitBusy = false;
+async function submitMaster(){
   if(!guardWrite('master')) return;
+  if(masterSubmitBusy) return; /* cegah submit ganda selagi menunggu Supabase */
   const kode = val('m_kode').trim();
   if(!kode){ toast("Kode Barang wajib diisi.","crit"); document.getElementById('m_kode')?.focus(); return; }
   if(master.some(m=>m.kode===kode)){
     toast(`Kode <b>${esc(kode)}</b> sudah terdaftar. Gunakan kode lain.`,"crit");
     document.getElementById('m_kode')?.focus(); return;
   }
-  master.push({kode, nama:val('m_nama'), kategori:val('m_kategori').trim(), merk:val('m_merk'),
+  const foto = takeFoto('m_foto'); /* dipanggil sekali -- takeFoto() menghapus preview-nya sendiri */
+  const payload = { kode, nama:val('m_nama'), kategori:val('m_kategori').trim(), merk:val('m_merk'),
     ukuran:val('m_ukuran'), satuan:val('m_satuan'), lokasi:val('m_lokasi'), rak:val('m_rak'),
-    supplier:val('m_supplier'), stokAwal:numVal('m_stokAwal'), min:numVal('m_min'), max:numVal('m_max'),
-    kondisi:val('m_kondisi'), status:val('m_status'), tglExpired:val('m_tglExpired')||null,
-    keterangan:val('m_keterangan'), foto:takeFoto('m_foto'), createdAt:new Date().toISOString()});
+    supplier:val('m_supplier'), stok_awal:numVal('m_stokAwal'), min:numVal('m_min'), max:numVal('m_max'),
+    kondisi:val('m_kondisi'), status:val('m_status'), tgl_expired:val('m_tglExpired')||null,
+    keterangan:val('m_keterangan'), foto, created_at:new Date().toISOString(),
+    created_by: currentSession?.user?.id || null };
+
+  masterSubmitBusy = true;
+  let data, error;
+  try{
+    ({ data, error } = await supabaseClient.from('master').insert(payload).select().single());
+  }catch(err){ error = err; }
+  masterSubmitBusy = false;
+
+  if(error){
+    console.error("Gagal menyimpan item Master ke Supabase:", error);
+    if(error.code === '23505' || /duplicate key/i.test(error.message||'')){
+      toast(`Kode <b>${esc(kode)}</b> sudah terdaftar di database. Gunakan kode lain.`,"crit");
+    }else{
+      toast("Gagal menyimpan item ke database. Item TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    }
+    document.getElementById('m_kode')?.focus();
+    return; /* penting: state lokal & localStorage TIDAK disentuh saat gagal */
+  }
+
+  master.push({ id:data.id, kode:data.kode, nama:data.nama, kategori:data.kategori, merk:data.merk,
+    ukuran:data.ukuran, satuan:data.satuan, lokasi:data.lokasi, rak:data.rak, supplier:data.supplier,
+    stokAwal:data.stok_awal, min:data.min, max:data.max, kondisi:data.kondisi, status:data.status,
+    tglExpired:data.tgl_expired, keterangan:data.keterangan, foto:data.foto, createdAt:data.created_at });
   bumpData();
   const s = {m_lokasi:val('m_lokasi'), m_kategori:val('m_kategori'), m_supplier:val('m_supplier')};
   resetForm('master', s);
@@ -4699,6 +5005,14 @@ ds.forEach(d=>d.addEventListener('toggle',()=>{ if(d.open) ds.forEach(o=>{ if(o!
     const isApp = want === 'app';
 
     if(isApp){
+      /* Muat ulang profile/role setiap kali masuk ke dashboard --
+         supaya perubahan role oleh Administrator (via User Management)
+         langsung berlaku di kunjungan berikutnya tanpa perlu logout. */
+      if(typeof loadProfile === 'function') loadProfile();
+      /* Master Inventory: Supabase adalah source of truth -- dimuat
+         ulang setiap kali masuk #/app supaya perubahan dari device lain
+         langsung terlihat cukup dengan refresh (lihat loadMasterFromSupabase). */
+      if(typeof loadMasterFromSupabase === 'function') loadMasterFromSupabase();
       /* Dashboard dirender ulang saat masuk: ketika tersembunyi,
          canvas Chart.js berukuran nol sehingga grafik perlu dibangun
          kembali pada dimensi yang sebenarnya. */
