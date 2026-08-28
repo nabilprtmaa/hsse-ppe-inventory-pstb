@@ -1546,6 +1546,7 @@ async function handleLoginSubmit(e){
 }
 
 async function handleLogout(){
+  if(typeof unsubscribeMasterRealtime === 'function') unsubscribeMasterRealtime();
   try{ await supabaseClient.auth.signOut(); }catch(err){ console.error(err); }
   currentSession = null;
   updateSessionUI();
@@ -2455,7 +2456,179 @@ async function loadMasterFromSupabase(){
        boleh dipakai sebagai fallback bila Supabase tidak terjangkau. */
     toast("Gagal memuat Master Inventory terbaru dari database. Menampilkan cache terakhir di perangkat ini (mungkin tidak terbaru).","crit");
   }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
   if(typeof renderAll === 'function') renderAll();
+}
+
+/* =====================================================================
+   REALTIME -- notifikasi otomatis saat Master Inventory berubah dari
+   device/tab/sesi lain, tanpa perlu refresh atau pindah menu.
+   CATATAN: hanya berlaku untuk Master (satu-satunya tabel yang sudah di
+   Supabase). 8 modul transaksi lain masih localStorage -- perubahan di
+   sana tidak bisa disiarkan real-time sampai turut dimigrasikan.
+   PRASYARAT: Realtime harus diaktifkan untuk tabel "master" di Supabase
+   Dashboard -> Database -> Replication (centang tabel "master"). Tanpa
+   itu, subscribe() di bawah tidak akan pernah menerima event apa pun,
+   tapi juga tidak akan error -- hanya diam saja.
+===================================================================== */
+let masterRealtimeChannel = null;
+function subscribeMasterRealtime(){
+  if(masterRealtimeChannel) return; /* sudah berlangganan -- jangan dobel saat re-entry #/app */
+  masterRealtimeChannel = supabaseClient
+    .channel('master-changes')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'master' }, (payload) => {
+      /* Perubahan bisa berasal dari tab ini sendiri (device sendiri yang baru
+         insert/update/delete) -- tetap aman dipanggil ulang, hanya sedikit
+         boros satu fetch tambahan, tidak menyebabkan data ganda/salah. */
+      loadMasterFromSupabase();
+      const label = payload.eventType === 'INSERT' ? 'ditambahkan'
+                  : payload.eventType === 'DELETE' ? 'dihapus'
+                  : 'diperbarui';
+      toast(`Master Inventory ${label} dari perangkat/sesi lain.`, "info");
+    })
+    .subscribe();
+}
+function unsubscribeMasterRealtime(){
+  if(masterRealtimeChannel){ supabaseClient.removeChannel(masterRealtimeChannel); masterRealtimeChannel = null; }
+}
+
+/* =====================================================================
+   BARANG MASUK -- Supabase (public.barang_masuk) sebagai SOURCE OF TRUTH
+   Modul kedua yang dipindah (setelah Master). Pola identik dengan
+   loadMasterFromSupabase(): localStorage tetap terisi lewat saveData()
+   sebagai cache/fallback murni -- cache lama hanya dipakai kalau fetch
+   ke Supabase gagal, dan selalu ditimpa bersih begitu fetch berhasil.
+===================================================================== */
+let masukLoadError = false;
+async function loadMasukFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient
+      .from('barang_masuk').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    masuk = (data||[]).map(row => ({
+      id: row.id, doc: row.doc, tanggal: row.tanggal, supplier: row.supplier, kode: row.kode,
+      jumlah: row.jumlah, pic: row.pic, ket: row.ket, foto: row.foto, createdAt: row.created_at
+    }));
+    masukLoadError = false;
+  }catch(err){
+    console.error("Gagal memuat Barang Masuk dari Supabase:", err);
+    masukLoadError = true;
+    toast("Gagal memuat Barang Masuk terbaru dari database. Menampilkan cache terakhir di perangkat ini (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+
+/* =====================================================================
+   7 MODUL LAIN -- Supabase sebagai SOURCE OF TRUTH
+   Pola identik dengan Master/Barang Masuk. Masing-masing dipanggil dari
+   router setiap kali #/app dimasuki, dan digabung lewat loadAllFromSupabase()
+   supaya router/clearAllData tidak perlu memanggil 9 fungsi satu per satu.
+===================================================================== */
+async function loadKeluarFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient.from('barang_keluar').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    keluar = (data||[]).map(row => ({ id:row.id, doc:row.doc, tanggal:row.tanggal, tujuan:row.tujuan,
+      kode:row.kode, jumlah:row.jumlah, pic:row.pic, ket:row.ket, foto:row.foto, createdAt:row.created_at }));
+  }catch(err){
+    console.error("Gagal memuat Barang Keluar dari Supabase:", err);
+    toast("Gagal memuat Barang Keluar terbaru dari database. Menampilkan cache terakhir (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+async function loadPinjamFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient.from('peminjaman').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    pinjam = (data||[]).map(row => ({ id:row.id, no:row.no, tanggal:row.tanggal, nama:row.nama, dept:row.dept,
+      kode:row.kode, jumlah:row.jumlah, tglPinjam:row.tgl_pinjam, rencana:row.rencana, status:row.status,
+      pic:row.pic, ket:row.ket, foto:row.foto, createdAt:row.created_at }));
+  }catch(err){
+    console.error("Gagal memuat Peminjaman dari Supabase:", err);
+    toast("Gagal memuat Peminjaman terbaru dari database. Menampilkan cache terakhir (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+async function loadKembaliFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient.from('pengembalian').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    kembali = (data||[]).map(row => ({ id:row.id, no:row.no, noPinjam:row.no_pinjam, tanggal:row.tanggal,
+      nama:row.nama, dept:row.dept, kode:row.kode, jumlah:row.jumlah, kondisi:row.kondisi, status:row.status,
+      pic:row.pic, ket:row.ket, foto:row.foto, createdAt:row.created_at }));
+  }catch(err){
+    console.error("Gagal memuat Pengembalian dari Supabase:", err);
+    toast("Gagal memuat Pengembalian terbaru dari database. Menampilkan cache terakhir (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+async function loadRusakFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient.from('barang_rusak').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    rusak = (data||[]).map(row => ({ id:row.id, no:row.no, tanggal:row.tanggal, kode:row.kode, jumlah:row.jumlah,
+      penyebab:row.penyebab, tindakan:row.tindakan, status:row.status, foto:row.foto, createdAt:row.created_at }));
+  }catch(err){
+    console.error("Gagal memuat Barang Rusak dari Supabase:", err);
+    toast("Gagal memuat Barang Rusak terbaru dari database. Menampilkan cache terakhir (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+async function loadHilangFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient.from('barang_hilang').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    hilang = (data||[]).map(row => ({ id:row.id, no:row.no, tanggal:row.tanggal, kode:row.kode, jumlah:row.jumlah,
+      lokasi:row.lokasi, pic:row.pic, status:row.status, ket:row.ket, foto:row.foto, createdAt:row.created_at }));
+  }catch(err){
+    console.error("Gagal memuat Barang Hilang dari Supabase:", err);
+    toast("Gagal memuat Barang Hilang terbaru dari database. Menampilkan cache terakhir (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+async function loadExpiredLogFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient.from('expired_log').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    expiredLog = (data||[]).map(row => ({ id:row.id, kode:row.kode, tindakan:row.tindakan, tanggal:row.tanggal,
+      pic:row.pic, catatan:row.catatan, createdAt:row.created_at }));
+  }catch(err){
+    console.error("Gagal memuat log expired dari Supabase:", err);
+    toast("Gagal memuat log expired terbaru dari database. Menampilkan cache terakhir (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+async function loadOpnameFromSupabase(){
+  try{
+    const { data, error } = await supabaseClient.from('stock_opname').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    opname = (data||[]).map(row => ({ id:row.id, no:row.no, tanggal:row.tanggal, lokasi:row.lokasi, kode:row.kode,
+      stokFisik:row.stok_fisik, pic:row.pic, catatan:row.catatan, foto:row.foto, createdAt:row.created_at }));
+  }catch(err){
+    console.error("Gagal memuat Stock Opname dari Supabase:", err);
+    toast("Gagal memuat Stock Opname terbaru dari database. Menampilkan cache terakhir (mungkin tidak terbaru).","crit");
+  }
+  bumpData(); /* invalidasi cache computeMaster() -- data baru dari Supabase harus dihitung ulang */
+  if(typeof renderAll === 'function') renderAll();
+}
+
+/* Satu pintu masuk untuk memuat SEMUA modul dari Supabase sekaligus --
+   dipanggil dari router (sekali per masuk #/app) dan clearAllData().
+   Dijalankan paralel (Promise.all) supaya waktu tunggu total = fetch
+   TERLAMA, bukan jumlah kesembilan fetch dijumlahkan. */
+async function loadAllFromSupabase(){
+  await Promise.all([
+    loadMasterFromSupabase(), loadMasukFromSupabase(), loadKeluarFromSupabase(),
+    loadPinjamFromSupabase(), loadKembaliFromSupabase(), loadRusakFromSupabase(),
+    loadHilangFromSupabase(), loadExpiredLogFromSupabase(), loadOpnameFromSupabase(),
+  ]);
 }
 
 /* Kegagalan simpan kini memunculkan banner, bukan teks kecil di pojok --
@@ -2484,8 +2657,7 @@ function renderSaveIndicator(ok){
 }
 
 function clearAllData(){
-  if(!confirm("Hapus SEMUA data transaksi (Barang Masuk/Keluar, Peminjaman, Rusak, Hilang, Opname, dsb) yang tersimpan di browser ini?\n\nMaster Inventory TIDAK terpengaruh -- data itu tersimpan di database Supabase, bukan di browser ini.\n\nTindakan ini tidak dapat dibatalkan. Sebaiknya lakukan Export terlebih dahulu.")) return;
-  masuk=[]; keluar=[]; pinjam=[]; kembali=[]; rusak=[]; hilang=[]; opname=[]; expiredLog=[];
+  if(!confirm("Bersihkan cache/draf lokal di browser ini?\n\nSeluruh data (Master Inventory, Barang Masuk, Barang Keluar, Peminjaman, Pengembalian, Barang Rusak, Barang Hilang, Log Expired, Stock Opname) tersimpan di database Supabase dan TIDAK akan terhapus oleh tombol ini -- hanya cache/draf di browser ini yang dibersihkan, lalu seluruh data dimuat ulang dari Supabase.")) return;
   localStorage.removeItem(STORAGE_KEY);
   localStorage.removeItem(DRAFT_KEY);
   drafts = {};
@@ -2493,41 +2665,216 @@ function clearAllData(){
   fotoPreviews = {};
   buildContentShell();
   renderAll();
-  if(typeof loadMasterFromSupabase === 'function') loadMasterFromSupabase(); /* Master dimuat ulang dari Supabase, bukan ikut kosong */
-  toast("Seluruh data transaksi lokal telah dihapus. Master Inventory tidak terpengaruh.", "warn");
+  if(typeof loadAllFromSupabase === 'function') loadAllFromSupabase(); /* seluruh 9 modul dimuat ulang dari Supabase, bukan ikut kosong */
+  toast("Cache/draf lokal dibersihkan. Seluruh data dimuat ulang dari database.", "info");
 }
 
 /* =====================================================================
    HAPUS DATA -- satu registry menggantikan 8 fungsi kembar.
    Nama fungsi lama dipertahankan agar pemanggil di markup tetap bekerja.
 ===================================================================== */
-const DELETE_TARGETS = {
-  masuk:   {label:"Barang Masuk",     arr:()=>masuk,   page:"masuk"},
-  keluar:  {label:"Barang Keluar",    arr:()=>keluar,  page:"keluar"},
-  pinjam:  {label:"Peminjaman",       arr:()=>pinjam,  page:"pinjam"},
-  kembali: {label:"Pengembalian",     arr:()=>kembali, page:"kembali"},
-  rusak:   {label:"Barang Rusak",     arr:()=>rusak,   page:"rusak"},
-  hilang:  {label:"Barang Hilang",    arr:()=>hilang,  page:"hilang"},
-  opname:  {label:"Stock Opname",     arr:()=>opname,  page:"opname"},
-  expired: {label:"tindak lanjut",    arr:()=>expiredLog, page:"expired"},
-};
-function deleteRow(kind, i){
-  if(!guardWrite(kind)) return;
-  const t = DELETE_TARGETS[kind]; if(!t) return;
-  const arr = t.arr();
-  const removed = arr.splice(i,1)[0];
-  resetForm(t.page);
-  toast(`Data ${esc(t.label)} dihapus.`, "warn",
-    {label:"Urungkan", run:()=>{ arr.splice(i,0,removed); resetForm(t.page); toast("Penghapusan dibatalkan.","good"); }});
+/* Barang Keluar -- Supabase (public.barang_keluar) */
+async function deleteKeluar(i){
+  if(!guardWrite('keluar')) return;
+  const item = keluar[i]; if(!item) return;
+  if(!item.id){ toast(`Data ini belum tersinkron ke database. Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit"); return; }
+  const { error } = await supabaseClient.from('barang_keluar').delete().eq('id', item.id);
+  if(error){ console.error("Gagal menghapus Barang Keluar dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit"); return; }
+  keluar.splice(i,1);
+  resetForm('keluar');
+  toast(`Data ${esc(item.doc)} dihapus.`, "warn", {label:"Urungkan", run:()=>undoDeleteKeluar(item, i)});
 }
-function deleteMasuk(i){ deleteRow('masuk',i); }
-function deleteKeluar(i){ deleteRow('keluar',i); }
-function deletePinjam(i){ deleteRow('pinjam',i); }
-function deleteKembali(i){ deleteRow('kembali',i); }
-function deleteRusak(i){ deleteRow('rusak',i); }
-function deleteHilang(i){ deleteRow('hilang',i); }
-function deleteOpname(i){ deleteRow('opname',i); }
-function deleteExpiredLog(i){ deleteRow('expired',i); }
+async function undoDeleteKeluar(item, idx){
+  const payload = { doc:item.doc, tanggal:item.tanggal, tujuan:item.tujuan, kode:item.kode,
+    jumlah:item.jumlah, pic:item.pic, ket:item.ket, foto:item.foto, created_at:item.createdAt,
+    created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('barang_keluar').insert(payload).select().single();
+  if(error){ console.error("Gagal membatalkan penghapusan Barang Keluar:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit"); return; }
+  keluar.splice(idx,0,{ ...item, id:data.id });
+  resetForm('keluar');
+  toast("Penghapusan dibatalkan.","good");
+}
+
+/* Peminjaman -- Supabase (public.peminjaman) */
+async function deletePinjam(i){
+  if(!guardWrite('pinjam')) return;
+  const item = pinjam[i]; if(!item) return;
+  if(!item.id){ toast(`Data ini belum tersinkron ke database. Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit"); return; }
+  const { error } = await supabaseClient.from('peminjaman').delete().eq('id', item.id);
+  if(error){ console.error("Gagal menghapus Peminjaman dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit"); return; }
+  pinjam.splice(i,1);
+  resetForm('pinjam');
+  toast(`Data ${esc(item.no)} dihapus.`, "warn", {label:"Urungkan", run:()=>undoDeletePinjam(item, i)});
+}
+async function undoDeletePinjam(item, idx){
+  const payload = { no:item.no, tanggal:item.tanggal, nama:item.nama, dept:item.dept, kode:item.kode,
+    jumlah:item.jumlah, tgl_pinjam:item.tglPinjam, rencana:item.rencana, status:item.status,
+    pic:item.pic, ket:item.ket, foto:item.foto, created_at:item.createdAt,
+    created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('peminjaman').insert(payload).select().single();
+  if(error){ console.error("Gagal membatalkan penghapusan Peminjaman:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit"); return; }
+  pinjam.splice(idx,0,{ ...item, id:data.id });
+  resetForm('pinjam');
+  toast("Penghapusan dibatalkan.","good");
+}
+
+/* Pengembalian -- Supabase (public.pengembalian) */
+async function deleteKembali(i){
+  if(!guardWrite('kembali')) return;
+  const item = kembali[i]; if(!item) return;
+  if(!item.id){ toast(`Data ini belum tersinkron ke database. Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit"); return; }
+  const { error } = await supabaseClient.from('pengembalian').delete().eq('id', item.id);
+  if(error){ console.error("Gagal menghapus Pengembalian dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit"); return; }
+  kembali.splice(i,1);
+  resetForm('kembali');
+  toast(`Data ${esc(item.no)} dihapus.`, "warn", {label:"Urungkan", run:()=>undoDeleteKembali(item, i)});
+}
+async function undoDeleteKembali(item, idx){
+  const payload = { no:item.no, no_pinjam:item.noPinjam, tanggal:item.tanggal, nama:item.nama, dept:item.dept,
+    kode:item.kode, jumlah:item.jumlah, kondisi:item.kondisi, status:item.status, pic:item.pic, ket:item.ket,
+    foto:item.foto, created_at:item.createdAt, created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('pengembalian').insert(payload).select().single();
+  if(error){ console.error("Gagal membatalkan penghapusan Pengembalian:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit"); return; }
+  kembali.splice(idx,0,{ ...item, id:data.id });
+  resetForm('kembali');
+  toast("Penghapusan dibatalkan.","good");
+}
+
+/* Barang Rusak -- Supabase (public.barang_rusak) */
+async function deleteRusak(i){
+  if(!guardWrite('rusak')) return;
+  const item = rusak[i]; if(!item) return;
+  if(!item.id){ toast(`Data ini belum tersinkron ke database. Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit"); return; }
+  const { error } = await supabaseClient.from('barang_rusak').delete().eq('id', item.id);
+  if(error){ console.error("Gagal menghapus Barang Rusak dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit"); return; }
+  rusak.splice(i,1);
+  resetForm('rusak');
+  toast(`Data ${esc(item.no)} dihapus.`, "warn", {label:"Urungkan", run:()=>undoDeleteRusak(item, i)});
+}
+async function undoDeleteRusak(item, idx){
+  const payload = { no:item.no, tanggal:item.tanggal, kode:item.kode, jumlah:item.jumlah,
+    penyebab:item.penyebab, tindakan:item.tindakan, status:item.status, foto:item.foto,
+    created_at:item.createdAt, created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('barang_rusak').insert(payload).select().single();
+  if(error){ console.error("Gagal membatalkan penghapusan Barang Rusak:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit"); return; }
+  rusak.splice(idx,0,{ ...item, id:data.id });
+  resetForm('rusak');
+  toast("Penghapusan dibatalkan.","good");
+}
+
+/* Barang Hilang -- Supabase (public.barang_hilang) */
+async function deleteHilang(i){
+  if(!guardWrite('hilang')) return;
+  const item = hilang[i]; if(!item) return;
+  if(!item.id){ toast(`Data ini belum tersinkron ke database. Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit"); return; }
+  const { error } = await supabaseClient.from('barang_hilang').delete().eq('id', item.id);
+  if(error){ console.error("Gagal menghapus Barang Hilang dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit"); return; }
+  hilang.splice(i,1);
+  resetForm('hilang');
+  toast(`Data ${esc(item.no)} dihapus.`, "warn", {label:"Urungkan", run:()=>undoDeleteHilang(item, i)});
+}
+async function undoDeleteHilang(item, idx){
+  const payload = { no:item.no, tanggal:item.tanggal, kode:item.kode, jumlah:item.jumlah,
+    lokasi:item.lokasi, pic:item.pic, status:item.status, ket:item.ket, foto:item.foto,
+    created_at:item.createdAt, created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('barang_hilang').insert(payload).select().single();
+  if(error){ console.error("Gagal membatalkan penghapusan Barang Hilang:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit"); return; }
+  hilang.splice(idx,0,{ ...item, id:data.id });
+  resetForm('hilang');
+  toast("Penghapusan dibatalkan.","good");
+}
+
+/* Stock Opname -- Supabase (public.stock_opname) */
+async function deleteOpname(i){
+  if(!guardWrite('opname')) return;
+  const item = opname[i]; if(!item) return;
+  if(!item.id){ toast(`Data ini belum tersinkron ke database. Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit"); return; }
+  const { error } = await supabaseClient.from('stock_opname').delete().eq('id', item.id);
+  if(error){ console.error("Gagal menghapus Stock Opname dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit"); return; }
+  opname.splice(i,1);
+  resetForm('opname');
+  toast(`Data ${esc(item.no)} dihapus.`, "warn", {label:"Urungkan", run:()=>undoDeleteOpname(item, i)});
+}
+async function undoDeleteOpname(item, idx){
+  const payload = { no:item.no, tanggal:item.tanggal, lokasi:item.lokasi, kode:item.kode,
+    stok_fisik:item.stokFisik, pic:item.pic, catatan:item.catatan, foto:item.foto,
+    created_at:item.createdAt, created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('stock_opname').insert(payload).select().single();
+  if(error){ console.error("Gagal membatalkan penghapusan Stock Opname:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit"); return; }
+  opname.splice(idx,0,{ ...item, id:data.id });
+  resetForm('opname');
+  toast("Penghapusan dibatalkan.","good");
+}
+
+/* Log Tindak Lanjut Expired -- Supabase (public.expired_log) */
+async function deleteExpiredLog(i){
+  if(!guardWrite('expired')) return;
+  const item = expiredLog[i]; if(!item) return;
+  if(!item.id){ toast(`Data ini belum tersinkron ke database. Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit"); return; }
+  const { error } = await supabaseClient.from('expired_log').delete().eq('id', item.id);
+  if(error){ console.error("Gagal menghapus log expired dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit"); return; }
+  expiredLog.splice(i,1);
+  resetForm('expired');
+  toast(`Tindak lanjut ${esc(item.kode)} dihapus.`, "warn", {label:"Urungkan", run:()=>undoDeleteExpiredLog(item, i)});
+}
+async function undoDeleteExpiredLog(item, idx){
+  const payload = { kode:item.kode, tindakan:item.tindakan, tanggal:item.tanggal, pic:item.pic,
+    catatan:item.catatan, created_at:item.createdAt, created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('expired_log').insert(payload).select().single();
+  if(error){ console.error("Gagal membatalkan penghapusan log expired:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit"); return; }
+  expiredLog.splice(idx,0,{ ...item, id:data.id });
+  resetForm('expired');
+  toast("Penghapusan dibatalkan.","good");
+}
+
+/* Barang Masuk -- Supabase (public.barang_masuk), mirip deleteMaster() */
+async function deleteMasuk(i){
+  if(!guardWrite('masuk')) return;
+  const item = masuk[i];
+  if(!item) return;
+  if(!item.id){
+    toast(`Data ini belum tersinkron ke database (tidak ada ID Supabase). Jalankan "Sinkronkan Sekarang" di User Management terlebih dahulu.`,"crit");
+    return;
+  }
+  const { error } = await supabaseClient.from('barang_masuk').delete().eq('id', item.id);
+  if(error){
+    console.error("Gagal menghapus Barang Masuk dari Supabase:", error);
+    toast("Gagal menghapus data dari database. Data TIDAK dihapus -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  masuk.splice(i,1);
+  resetForm('masuk');
+  toast(`Data ${esc(item.doc)} dihapus.`, "warn",
+    {label:"Urungkan", run:()=>undoDeleteMasuk(item, i)});
+}
+async function undoDeleteMasuk(item, idx){
+  const payload = { doc:item.doc, tanggal:item.tanggal, supplier:item.supplier, kode:item.kode,
+    jumlah:item.jumlah, pic:item.pic, ket:item.ket, foto:item.foto, created_at:item.createdAt,
+    created_by: currentSession?.user?.id || null };
+  const { data, error } = await supabaseClient.from('barang_masuk').insert(payload).select().single();
+  if(error){
+    console.error("Gagal membatalkan penghapusan Barang Masuk:", error);
+    toast("Gagal membatalkan penghapusan -- data tidak berhasil dikembalikan ke database.","crit");
+    return;
+  }
+  masuk.splice(idx,0,{ ...item, id:data.id });
+  resetForm('masuk');
+  toast("Penghapusan dibatalkan.","good");
+}
 async function deleteMaster(kode){
   if(!guardWrite('master')) return;
   const item = master.find(m=>m.kode===kode);
@@ -3368,8 +3715,8 @@ function dashboardTemplate(){
 
   <div class="surface surface--pad" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
     <div style="flex:1;min-width:220px">
-      <h3 class="panel-heading">Data tersimpan lokal</h3>
-      <p class="page-subtitle" style="margin-top:4px">Master Inventory kini tersimpan di database Supabase (sinkron antar-perangkat). Modul transaksi lain (Barang Masuk/Keluar, Peminjaman, dsb) masih tersimpan di browser ini. Lakukan Export secara berkala sebagai cadangan.</p>
+      <h3 class="panel-heading">Sinkronisasi Database</h3>
+      <p class="page-subtitle" style="margin-top:4px">Seluruh modul (Master Inventory, Barang Masuk, Barang Keluar, Peminjaman, Pengembalian, Barang Rusak, Barang Hilang, Log Expired, Stock Opname) kini tersimpan di database Supabase dan sinkron antar-perangkat. Browser ini hanya menyimpan cache/draf sebagai cadangan. Lakukan Export secara berkala sebagai cadangan tambahan.</p>
     </div>
     <button class="btn btn-secondary" onclick="exportData()">${ico('download','icon-sm')} Export JSON</button>
     <button class="btn btn-danger" onclick="clearAllData()">${ico('trash','icon-sm')} Hapus Semua Data</button>
@@ -4040,52 +4387,135 @@ async function submitMaster(){
   resetForm('master', s);
   toast(`Item <b>${esc(kode)}</b> ditambahkan ke Master.`,"good");
 }
-function submitMasuk(){
+let masukSubmitBusy = false;
+async function submitMasuk(){
   if(!guardWrite('masuk')) return;
+  if(masukSubmitBusy) return; /* cegah submit ganda selagi menunggu Supabase */
   const kode = requireKode('bm_kode'); if(!kode) return;
-  masuk.push({doc:val('bm_doc'), tanggal:val('bm_tgl'), supplier:val('bm_supplier'), kode,
-    jumlah:numVal('bm_jumlah'), pic:val('bm_pic'), ket:val('bm_ket'),
-    foto:takeFoto('bm_foto'), createdAt:new Date().toISOString()});
+  const foto = takeFoto('bm_foto');
+  const payload = { doc:val('bm_doc'), tanggal:val('bm_tgl'), supplier:val('bm_supplier'), kode,
+    jumlah:numVal('bm_jumlah'), pic:val('bm_pic'), ket:val('bm_ket'), foto,
+    created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+
+  masukSubmitBusy = true;
+  let data, error;
+  try{
+    ({ data, error } = await supabaseClient.from('barang_masuk').insert(payload).select().single());
+  }catch(err){ error = err; }
+  masukSubmitBusy = false;
+
+  if(error){
+    console.error("Gagal menyimpan Barang Masuk ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return; /* penting: state lokal & localStorage TIDAK disentuh saat gagal */
+  }
+
+  masuk.push({ id:data.id, doc:data.doc, tanggal:data.tanggal, supplier:data.supplier, kode:data.kode,
+    jumlah:data.jumlah, pic:data.pic, ket:data.ket, foto:data.foto, createdAt:data.created_at });
   bumpData();
   const doc = val('bm_doc');
   resetForm('masuk', {bm_tgl:val('bm_tgl'), bm_supplier:val('bm_supplier'), bm_pic:val('bm_pic')});
   toast(`<b>${esc(doc)}</b> tersimpan.`,"good");
 }
-function submitKeluar(){
+let keluarSubmitBusy = false;
+async function submitKeluar(){
   if(!guardWrite('keluar')) return;
+  if(keluarSubmitBusy) return;
   const kode = requireKode('bk_kode'); if(!kode) return;
   const jml = numVal('bk_jumlah');
   if(!checkStok(kode, jml)) return;
-  keluar.push({doc:val('bk_doc'), tanggal:val('bk_tgl'), tujuan:val('bk_tujuan'), kode,
-    jumlah:jml, pic:val('bk_pic'), ket:val('bk_ket'),
-    foto:takeFoto('bk_foto'), createdAt:new Date().toISOString()});
+  const foto = takeFoto('bk_foto');
+  const payload = { doc:val('bk_doc'), tanggal:val('bk_tgl'), tujuan:val('bk_tujuan'), kode,
+    jumlah:jml, pic:val('bk_pic'), ket:val('bk_ket'), foto,
+    created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+  keluarSubmitBusy = true;
+  let data, error;
+  try{ ({ data, error } = await supabaseClient.from('barang_keluar').insert(payload).select().single()); }
+  catch(err){ error = err; }
+  keluarSubmitBusy = false;
+  if(error){
+    console.error("Gagal menyimpan Barang Keluar ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  keluar.push({ id:data.id, doc:data.doc, tanggal:data.tanggal, tujuan:data.tujuan, kode:data.kode,
+    jumlah:data.jumlah, pic:data.pic, ket:data.ket, foto:data.foto, createdAt:data.created_at });
   bumpData();
   const doc = val('bk_doc');
   resetForm('keluar', {bk_tgl:val('bk_tgl'), bk_tujuan:val('bk_tujuan'), bk_pic:val('bk_pic')});
   toast(`<b>${esc(doc)}</b> tersimpan.`,"good");
 }
-function submitPinjam(){
+
+let pinjamSubmitBusy = false;
+async function submitPinjam(){
   if(!guardWrite('pinjam')) return;
+  if(pinjamSubmitBusy) return;
   const kode = requireKode('pj_kode'); if(!kode) return;
-  pinjam.push({no:val('pj_no'), tanggal:val('pj_tgl'), nama:val('pj_nama'), dept:val('pj_dept'), kode,
-    jumlah:numVal('pj_jumlah'), tglPinjam:val('pj_tglpinjam'), rencana:val('pj_rencana'),
-    status:val('pj_status'), pic:val('pj_pic'), ket:val('pj_ket'),
-    foto:takeFoto('pj_foto'), createdAt:new Date().toISOString()});
+  const foto = takeFoto('pj_foto');
+  const payload = { no:val('pj_no'), tanggal:val('pj_tgl'), nama:val('pj_nama'), dept:val('pj_dept'), kode,
+    jumlah:numVal('pj_jumlah'), tgl_pinjam:val('pj_tglpinjam'), rencana:val('pj_rencana'),
+    status:val('pj_status'), pic:val('pj_pic'), ket:val('pj_ket'), foto,
+    created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+  pinjamSubmitBusy = true;
+  let data, error;
+  try{ ({ data, error } = await supabaseClient.from('peminjaman').insert(payload).select().single()); }
+  catch(err){ error = err; }
+  pinjamSubmitBusy = false;
+  if(error){
+    console.error("Gagal menyimpan Peminjaman ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  pinjam.push({ id:data.id, no:data.no, tanggal:data.tanggal, nama:data.nama, dept:data.dept, kode:data.kode,
+    jumlah:data.jumlah, tglPinjam:data.tgl_pinjam, rencana:data.rencana, status:data.status,
+    pic:data.pic, ket:data.ket, foto:data.foto, createdAt:data.created_at });
   bumpData();
   const no = val('pj_no');
   resetForm('pinjam', {pj_tgl:val('pj_tgl'), pj_dept:val('pj_dept'), pj_pic:val('pj_pic')});
   toast(`Peminjaman <b>${esc(no)}</b> tercatat.`,"good");
 }
-function submitKembali(){
+
+let kembaliSubmitBusy = false;
+async function submitKembali(){
   if(!guardWrite('kembali')) return;
+  if(kembaliSubmitBusy) return;
   const kode = requireKode('rt_kode'); if(!kode) return;
-  kembali.push({no:val('rt_no'), noPinjam:val('rt_nopinjam'), tanggal:val('rt_tgl'), nama:val('rt_nama'),
-    dept:val('rt_dept'), kode, jumlah:numVal('rt_jumlah'), kondisi:val('rt_kondisi'),
-    status:val('rt_status'), pic:val('rt_pic'), ket:val('rt_ket'),
-    foto:takeFoto('rt_foto'), createdAt:new Date().toISOString()});
-  /* Peminjaman terkait otomatis ditandai selesai -- sebelumnya harus diubah manual */
+  const foto = takeFoto('rt_foto');
+  const statusVal = val('rt_status');
   const noP = val('rt_nopinjam');
-  if(noP){ const p = pinjam.find(x=>x.no===noP); if(p && val('rt_status')==="Selesai") p.status = "Dikembalikan"; }
+  const payload = { no:val('rt_no'), no_pinjam:noP, tanggal:val('rt_tgl'), nama:val('rt_nama'),
+    dept:val('rt_dept'), kode, jumlah:numVal('rt_jumlah'), kondisi:val('rt_kondisi'),
+    status:statusVal, pic:val('rt_pic'), ket:val('rt_ket'), foto,
+    created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+  kembaliSubmitBusy = true;
+  let data, error;
+  try{ ({ data, error } = await supabaseClient.from('pengembalian').insert(payload).select().single()); }
+  catch(err){ error = err; }
+  kembaliSubmitBusy = false;
+  if(error){
+    console.error("Gagal menyimpan Pengembalian ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  kembali.push({ id:data.id, no:data.no, noPinjam:data.no_pinjam, tanggal:data.tanggal, nama:data.nama,
+    dept:data.dept, kode:data.kode, jumlah:data.jumlah, kondisi:data.kondisi, status:data.status,
+    pic:data.pic, ket:data.ket, foto:data.foto, createdAt:data.created_at });
+  /* Peminjaman terkait otomatis ditandai selesai di Supabase juga --
+     kegagalan langkah ini tidak membatalkan Pengembalian yang sudah
+     tersimpan; hanya diberi peringatan agar diperiksa manual. */
+  if(noP && statusVal==="Selesai"){
+    const p = pinjam.find(x=>x.no===noP);
+    if(p && p.id){
+      try{
+        const { error: upErr } = await supabaseClient.from('peminjaman').update({status:'Dikembalikan'}).eq('id', p.id);
+        if(upErr) throw upErr;
+        p.status = "Dikembalikan";
+      }catch(err){
+        console.error("Gagal memperbarui status Peminjaman terkait:", err);
+        toast(`Pengembalian tersimpan, tapi status Peminjaman ${esc(noP)} gagal diperbarui otomatis -- ubah manual di modul Peminjaman.`,"warn");
+      }
+    }
+  }
   bumpData();
   const no = val('rt_no');
   const kond = val('rt_kondisi');
@@ -4096,43 +4526,106 @@ function submitKembali(){
   if(kond==="Hilang") toast("Kondisi hilang &mdash; catat juga di modul Barang Hilang.","warn",
     {label:"Buka", run:()=>goTo('hilang')});
 }
-function submitRusak(){
+
+let rusakSubmitBusy = false;
+async function submitRusak(){
   if(!guardWrite('rusak')) return;
+  if(rusakSubmitBusy) return;
   const kode = requireKode('rs_kode'); if(!kode) return;
-  rusak.push({no:val('rs_no'), tanggal:val('rs_tgl'), kode, jumlah:numVal('rs_jumlah'),
-    penyebab:val('rs_penyebab'), tindakan:val('rs_tindakan'), status:val('rs_status'),
-    foto:takeFoto('rs_foto'), createdAt:new Date().toISOString()});
+  const foto = takeFoto('rs_foto');
+  const payload = { no:val('rs_no'), tanggal:val('rs_tgl'), kode, jumlah:numVal('rs_jumlah'),
+    penyebab:val('rs_penyebab'), tindakan:val('rs_tindakan'), status:val('rs_status'), foto,
+    created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+  rusakSubmitBusy = true;
+  let data, error;
+  try{ ({ data, error } = await supabaseClient.from('barang_rusak').insert(payload).select().single()); }
+  catch(err){ error = err; }
+  rusakSubmitBusy = false;
+  if(error){
+    console.error("Gagal menyimpan Barang Rusak ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  rusak.push({ id:data.id, no:data.no, tanggal:data.tanggal, kode:data.kode, jumlah:data.jumlah,
+    penyebab:data.penyebab, tindakan:data.tindakan, status:data.status, foto:data.foto, createdAt:data.created_at });
   bumpData();
   const no = val('rs_no');
   resetForm('rusak', {rs_tgl:val('rs_tgl')});
   toast(`<b>${esc(no)}</b> tercatat.`,"good");
 }
-function submitHilang(){
+
+let hilangSubmitBusy = false;
+async function submitHilang(){
   if(!guardWrite('hilang')) return;
+  if(hilangSubmitBusy) return;
   const kode = requireKode('hl_kode'); if(!kode) return;
-  hilang.push({no:val('hl_no'), tanggal:val('hl_tgl'), kode, jumlah:numVal('hl_jumlah'),
-    lokasi:val('hl_lokasi'), pic:val('hl_pic'), status:val('hl_status'), ket:val('hl_ket'),
-    foto:takeFoto('hl_foto'), createdAt:new Date().toISOString()});
+  const foto = takeFoto('hl_foto');
+  const payload = { no:val('hl_no'), tanggal:val('hl_tgl'), kode, jumlah:numVal('hl_jumlah'),
+    lokasi:val('hl_lokasi'), pic:val('hl_pic'), status:val('hl_status'), ket:val('hl_ket'), foto,
+    created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+  hilangSubmitBusy = true;
+  let data, error;
+  try{ ({ data, error } = await supabaseClient.from('barang_hilang').insert(payload).select().single()); }
+  catch(err){ error = err; }
+  hilangSubmitBusy = false;
+  if(error){
+    console.error("Gagal menyimpan Barang Hilang ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  hilang.push({ id:data.id, no:data.no, tanggal:data.tanggal, kode:data.kode, jumlah:data.jumlah,
+    lokasi:data.lokasi, pic:data.pic, status:data.status, ket:data.ket, foto:data.foto, createdAt:data.created_at });
   bumpData();
   const no = val('hl_no');
   resetForm('hilang', {hl_tgl:val('hl_tgl'), hl_lokasi:val('hl_lokasi'), hl_pic:val('hl_pic')});
   toast(`<b>${esc(no)}</b> tercatat.`,"good");
 }
-function submitExpiredLog(){
+
+let expiredLogSubmitBusy = false;
+async function submitExpiredLog(){
   if(!guardWrite('expired')) return;
+  if(expiredLogSubmitBusy) return;
   const kode = requireKode('ex_kode'); if(!kode) return;
-  expiredLog.push({kode, tindakan:val('ex_tindakan'), tanggal:val('ex_tgl'), pic:val('ex_pic'),
-    catatan:val('ex_catatan'), createdAt:new Date().toISOString()});
+  const payload = { kode, tindakan:val('ex_tindakan'), tanggal:val('ex_tgl'), pic:val('ex_pic'),
+    catatan:val('ex_catatan'), created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+  expiredLogSubmitBusy = true;
+  let data, error;
+  try{ ({ data, error } = await supabaseClient.from('expired_log').insert(payload).select().single()); }
+  catch(err){ error = err; }
+  expiredLogSubmitBusy = false;
+  if(error){
+    console.error("Gagal menyimpan log expired ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  expiredLog.push({ id:data.id, kode:data.kode, tindakan:data.tindakan, tanggal:data.tanggal,
+    pic:data.pic, catatan:data.catatan, createdAt:data.created_at });
   bumpData();
   resetForm('expired', {ex_tgl:val('ex_tgl'), ex_pic:val('ex_pic')});
   toast("Tindak lanjut tercatat.","good");
 }
-function submitOpname(){
+
+let opnameSubmitBusy = false;
+async function submitOpname(){
   if(!guardWrite('opname')) return;
+  if(opnameSubmitBusy) return;
   const kode = requireKode('op_kode'); if(!kode) return;
-  opname.push({no:val('op_no'), tanggal:val('op_tgl'), lokasi:val('op_lokasi'), kode,
-    stokFisik:numVal('op_stokfisik'), pic:val('op_pic'), catatan:val('op_catatan'),
-    foto:takeFoto('op_foto'), createdAt:new Date().toISOString()});
+  const foto = takeFoto('op_foto');
+  const payload = { no:val('op_no'), tanggal:val('op_tgl'), lokasi:val('op_lokasi'), kode,
+    stok_fisik:numVal('op_stokfisik'), pic:val('op_pic'), catatan:val('op_catatan'), foto,
+    created_at:new Date().toISOString(), created_by: currentSession?.user?.id || null };
+  opnameSubmitBusy = true;
+  let data, error;
+  try{ ({ data, error } = await supabaseClient.from('stock_opname').insert(payload).select().single()); }
+  catch(err){ error = err; }
+  opnameSubmitBusy = false;
+  if(error){
+    console.error("Gagal menyimpan Stock Opname ke Supabase:", error);
+    toast("Gagal menyimpan data ke database. Data TIDAK disimpan -- periksa koneksi lalu coba lagi.","crit");
+    return;
+  }
+  opname.push({ id:data.id, no:data.no, tanggal:data.tanggal, lokasi:data.lokasi, kode:data.kode,
+    stokFisik:data.stok_fisik, pic:data.pic, catatan:data.catatan, foto:data.foto, createdAt:data.created_at });
   bumpData();
   resetForm('opname', {op_tgl:val('op_tgl'), op_lokasi:val('op_lokasi'), op_pic:val('op_pic')});
   toast("Data opname tercatat.","good");
@@ -4749,13 +5242,13 @@ function renderLaporan(){
 /* =====================================================================
    RENDER ALL
 ===================================================================== */
-function renderAll(){
+function renderAll(skipSave){
   renderHeader();
   renderDashboard();
   renderMaster(); renderMasuk(); renderKeluar(); renderPinjam(); renderKembali();
   renderRusak(); renderHilang(); renderExpired(); renderOpname(); renderLaporan();
   applyRoleWriteVisibility();
-  saveData();
+  if(!skipSave) saveData();
 }
 
 /* =====================================================================
@@ -4766,7 +5259,12 @@ const restored = loadData();
 loadDrafts();
 bindDraftCapture();
 buildContentShell();
-renderAll();
+/* skipSave=true: pada titik ini status login & data Master dari Supabase
+   BELUM diketahui -- menyimpan sekarang berisiko menimpa localStorage
+   dengan `master` yang masih kosong/basi sebelum loadMasterFromSupabase()
+   sempat selesai. Render berikutnya (dari router / loadMasterFromSupabase)
+   akan menyimpan dengan benar begitu datanya sudah pasti. */
+renderAll(true);
 renderSaveIndicator(true);
 if(restored) console.log("Data dipulihkan dari penyimpanan browser.");
 
@@ -5009,10 +5507,13 @@ ds.forEach(d=>d.addEventListener('toggle',()=>{ if(d.open) ds.forEach(o=>{ if(o!
          supaya perubahan role oleh Administrator (via User Management)
          langsung berlaku di kunjungan berikutnya tanpa perlu logout. */
       if(typeof loadProfile === 'function') loadProfile();
-      /* Master Inventory: Supabase adalah source of truth -- dimuat
-         ulang setiap kali masuk #/app supaya perubahan dari device lain
-         langsung terlihat cukup dengan refresh (lihat loadMasterFromSupabase). */
-      if(typeof loadMasterFromSupabase === 'function') loadMasterFromSupabase();
+      /* Seluruh 9 modul: Supabase adalah source of truth -- dimuat ulang
+         setiap kali masuk #/app supaya perubahan dari device lain
+         langsung terlihat cukup dengan refresh (lihat loadAllFromSupabase). */
+      if(typeof loadAllFromSupabase === 'function') loadAllFromSupabase();
+      /* Notifikasi real-time -- sekali berlangganan per sesi (guarded di
+         dalam fungsinya sendiri), berjalan terus selama #/app terbuka. */
+      if(typeof subscribeMasterRealtime === 'function') subscribeMasterRealtime();
       /* Dashboard dirender ulang saat masuk: ketika tersembunyi,
          canvas Chart.js berukuran nol sehingga grafik perlu dibangun
          kembali pada dimensi yang sebenarnya. */
